@@ -1,31 +1,61 @@
 /**
- * Play — search YouTube by keyword, then send the audio (or video).
+ * Play — search YouTube by keyword, then send audio (mp3) or video (mp4).
+ * WORKS WITHOUT API WEBSITE — uses yt-search + ytdl-core directly.
+ *
  *   .play <judul lagu>     -> kirim audio (mp3)
  *   .playvid <judul>       -> kirim video (mp4)
- *   .spotify <url>         -> download lagu Spotify
  */
+const fs = require('fs');
 const config = require('../../config');
-const scraper = require('../../lib/scraper');
-const { isUrl } = require('../../lib/functions');
+const { isUrl, tmpFile } = require('../../lib/functions');
 
-let ytSearch;
+let ytSearch, ytdl;
 try { ytSearch = require('yt-search'); } catch { ytSearch = null; }
+try { ytdl = require('ytdl-core'); } catch { ytdl = null; }
 
 async function findVideo(query) {
-  if (isUrl(query)) return { url: query };
-  if (!ytSearch) throw new Error('yt-search belum terinstall.');
+  if (isUrl(query)) return { url: query, title: 'YouTube', timestamp: '' };
+  if (!ytSearch) throw new Error('yt-search belum terinstall. Jalankan: npm install yt-search');
   const r = await ytSearch(query);
   const v = r.videos?.[0];
   if (!v) throw new Error('Lagu/video gak ditemukan.');
   return v;
 }
 
+async function downloadYt(url, type = 'audio') {
+  if (!ytdl) throw new Error('ytdl-core belum terinstall. Jalankan: npm install ytdl-core');
+  const info = await ytdl.getInfo(url);
+  const title = info.videoDetails.title || 'audio';
+
+  let format;
+  if (type === 'audio') {
+    format = ytdl.chooseFormat(info.formats, { quality: 'highestaudio', filter: 'audioonly' });
+  } else {
+    format = ytdl.chooseFormat(info.formats, { quality: 'highest', filter: 'videoandaudio' });
+    if (!format) format = ytdl.chooseFormat(info.formats, { quality: 'highest' });
+  }
+
+  const ext = type === 'audio' ? 'mp3' : 'mp4';
+  const filePath = tmpFile(ext);
+
+  await new Promise((resolve, reject) => {
+    const stream = ytdl.downloadFromInfo(info, { format });
+    const ws = fs.createWriteStream(filePath);
+    stream.pipe(ws);
+    stream.on('error', reject);
+    ws.on('finish', resolve);
+    ws.on('error', reject);
+  });
+
+  return { filePath, title, ext };
+}
+
 module.exports = [
   {
     name: 'play',
-    command: ['play', 'ytplay'],
+    command: ['play', 'ytplay', 'song'],
     category: 'downloader',
-    desc: 'Cari & kirim audio dari YouTube',
+    desc: 'Cari & kirim audio/musik dari YouTube',
     usage: '.play <judul lagu>',
     limit: 1,
     async run(m, { text }) {
@@ -33,7 +63,9 @@ module.exports = [
       await m.react('🔎');
       try {
         const v = await findVideo(text);
-        if (v.title) {
+
+        // kirim info lagu dulu
+        if (v.thumbnail || v.image) {
           await m.replyMedia({
             image: { url: v.thumbnail || v.image },
             caption:
@@ -43,16 +75,19 @@ module.exports = [
               `⏳ Mengunduh audio...`,
           }).catch(() => {});
         }
-        const res = await scraper.ytmp3(v.url);
+
+        const { filePath, title } = await downloadYt(v.url, 'audio');
+        const buffer = fs.readFileSync(filePath);
         await m.replyMedia({
-          audio: { url: res.url || res.audio },
+          audio: buffer,
           mimetype: 'audio/mpeg',
-          fileName: `${(res.title || v.title || 'audio').slice(0, 40)}.mp3`,
+          fileName: `${title.slice(0, 40)}.mp3`,
         });
         await m.react('✅');
+        try { fs.unlinkSync(filePath); } catch {}
       } catch (e) {
         await m.react('❌');
-        await m.reply(`❌ Gagal.\n${e.code === 'NO_API' ? e.message : `_${e.message}_`}`);
+        await m.reply(`❌ Gagal.\n_${e.message}_`);
       }
     },
   },
@@ -68,39 +103,17 @@ module.exports = [
       await m.react('🔎');
       try {
         const v = await findVideo(text);
-        const res = await scraper.ytmp4(v.url, '360');
+        const { filePath, title } = await downloadYt(v.url, 'video');
+        const buffer = fs.readFileSync(filePath);
         await m.replyMedia({
-          video: { url: res.url || res.video },
-          caption: `🎬 *${res.title || v.title || 'YouTube'}*\n📺 ${res.quality || '360p'}\n\n_${config.botName}_`,
+          video: buffer,
+          caption: `🎬 *${title}*\n\n_${config.botName}_`,
         });
         await m.react('✅');
+        try { fs.unlinkSync(filePath); } catch {}
       } catch (e) {
         await m.react('❌');
-        await m.reply(`❌ Gagal.\n${e.code === 'NO_API' ? e.message : `_${e.message}_`}`);
-      }
-    },
-  },
-  {
-    name: 'spotify',
-    command: ['spotify', 'spotifydl'],
-    category: 'downloader',
-    desc: 'Download lagu dari Spotify',
-    usage: '.spotify <url>',
-    limit: 1,
-    async run(m, { text }) {
-      if (!isUrl(text)) return m.reply('🎧 Kirim link lagu Spotify.\nContoh: *.spotify https://open.spotify.com/track/xxxx*');
-      await m.react('⏳');
-      try {
-        const res = await scraper.spotify(text.trim());
-        await m.replyMedia({
-          audio: { url: res.url || res.audio },
-          mimetype: 'audio/mpeg',
-          fileName: `${(res.title || 'spotify').slice(0, 40)}.mp3`,
-        });
-        await m.react('✅');
-      } catch (e) {
-        await m.react('❌');
-        await m.reply(`❌ Gagal.\n${e.code === 'NO_API' ? e.message : `_${e.message}_`}`);
+        await m.reply(`❌ Gagal.\n_${e.message}_`);
       }
     },
   },
